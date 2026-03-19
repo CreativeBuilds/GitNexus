@@ -14,6 +14,7 @@
  */
 
 import fs from 'fs/promises';
+import path from 'path';
 import lbug from '@ladybugdb/core';
 
 /** Per-repo pool: one Database, many Connections */
@@ -27,6 +28,8 @@ interface PoolEntry {
   waiters: Array<(conn: lbug.Connection) => void>;
   lastUsed: number;
   dbPath: string;
+  /** Epoch ms when pool was created — used for stale detection */
+  createdAt: number;
 }
 
 const pool = new Map<string, PoolEntry>();
@@ -155,8 +158,21 @@ const LOCK_RETRY_DELAY_MS = 2000;
 export const initLbug = async (repoId: string, dbPath: string): Promise<void> => {
   const existing = pool.get(repoId);
   if (existing) {
-    existing.lastUsed = Date.now();
-    return;
+    // Check if the index was rebuilt since we opened the pool
+    try {
+      const metaPath = path.join(path.dirname(dbPath), 'meta.json');
+      const stat = await fs.stat(metaPath);
+      if (stat.mtimeMs > existing.createdAt) {
+        closeOne(repoId);
+        // Fall through to re-initialize with fresh data
+      } else {
+        existing.lastUsed = Date.now();
+        return;
+      }
+    } catch {
+      existing.lastUsed = Date.now();
+      return;
+    }
   }
 
   // Check if database exists
@@ -216,7 +232,7 @@ export const initLbug = async (repoId: string, dbPath: string): Promise<void> =>
     available.push(createConnection(db));
   }
 
-  pool.set(repoId, { db, available, checkedOut: 0, waiters: [], lastUsed: Date.now(), dbPath });
+  pool.set(repoId, { db, available, checkedOut: 0, waiters: [], lastUsed: Date.now(), dbPath, createdAt: Date.now() });
   ensureIdleTimer();
 
   // Load FTS extension once per shared Database
@@ -302,12 +318,14 @@ export const executeQuery = async (repoId: string, cypher: string): Promise<any[
   entry.lastUsed = Date.now();
 
   const conn = await checkout(entry);
+  silenceStdout();
   try {
     const queryResult = await withTimeout(conn.query(cypher), QUERY_TIMEOUT_MS, 'Query');
     const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
     const rows = await result.getAll();
     return rows;
   } finally {
+    restoreStdout();
     checkin(entry, conn);
   }
 };
@@ -329,6 +347,7 @@ export const executeParameterized = async (
   entry.lastUsed = Date.now();
 
   const conn = await checkout(entry);
+  silenceStdout();
   try {
     const stmt = await withTimeout(conn.prepare(cypher), QUERY_TIMEOUT_MS, 'Prepare');
     if (!stmt.isSuccess()) {
@@ -340,6 +359,7 @@ export const executeParameterized = async (
     const rows = await result.getAll();
     return rows;
   } finally {
+    restoreStdout();
     checkin(entry, conn);
   }
 };

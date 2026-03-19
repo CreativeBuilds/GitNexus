@@ -48,6 +48,8 @@ export interface AnalyzeOptions {
   embeddings?: boolean;
   skills?: boolean;
   verbose?: boolean;
+  /** Commander --no-context flag: defaults to true, becomes false when --no-context passed */
+  context?: boolean;
 }
 
 /** Threshold: auto-skip embeddings for repos with more nodes than this */
@@ -327,20 +329,24 @@ export const analyzeCommand = async (
   }
 
   let generatedSkills: GeneratedSkillInfo[] = [];
-  if (options?.skills && pipelineResult.communityResult) {
-    updateBar(99, 'Generating skill files...');
-    const skillResult = await generateSkillFiles(repoPath, projectName, pipelineResult);
-    generatedSkills = skillResult.skills;
+  let aiContext: any;
+  if (options?.context === false) {
+    aiContext = { files: [], agents: null, claude: null, skills: [] };
+  } else {
+    if (options?.skills && pipelineResult.communityResult) {
+      updateBar(99, 'Generating skill files...');
+      const skillResult = await generateSkillFiles(repoPath, projectName, pipelineResult);
+      generatedSkills = skillResult.skills;
+    }
+    aiContext = await generateAIContextFiles(repoPath, storagePath, projectName, {
+      files: pipelineResult.totalFileCount,
+      nodes: stats.nodes,
+      edges: stats.edges,
+      communities: pipelineResult.communityResult?.stats.totalCommunities,
+      clusters: aggregatedClusterCount,
+      processes: pipelineResult.processResult?.stats.totalProcesses,
+    }, generatedSkills);
   }
-
-  const aiContext = await generateAIContextFiles(repoPath, storagePath, projectName, {
-    files: pipelineResult.totalFileCount,
-    nodes: stats.nodes,
-    edges: stats.edges,
-    communities: pipelineResult.communityResult?.stats.totalCommunities,
-    clusters: aggregatedClusterCount,
-    processes: pipelineResult.processResult?.stats.totalProcesses,
-  }, generatedSkills);
 
   await closeLbug();
   // Note: we intentionally do NOT call disposeEmbedder() here.

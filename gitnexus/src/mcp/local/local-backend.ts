@@ -1362,8 +1362,8 @@ export class LocalBackend {
     for (let depth = 1; depth <= maxDepth && frontier.length > 0; depth++) {
       const nextFrontier: string[] = [];
       
-      // Batch frontier nodes into a single Cypher query per depth level
       const idList = frontier.map(id => `'${id.replace(/'/g, "''")}'`).join(', ');
+      const visitedList = [...visited].map(id => `'${id.replace(/'/g, "''")}'`).join(', ');
       const query = direction === 'upstream'
         ? `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence`
         : `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN [${idList}] AND r.type IN [${relTypeFilter}]${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence`;
@@ -1374,24 +1374,41 @@ export class LocalBackend {
         for (const rel of related) {
           const relId = rel.id || rel[1];
           const filePath = rel.filePath || rel[4] || '';
-          
           if (!includeTests && isTestFilePath(filePath)) continue;
-          
           if (!visited.has(relId)) {
             visited.add(relId);
             nextFrontier.push(relId);
             impacted.push({
-              depth,
-              id: relId,
-              name: rel.name || rel[2],
-              type: rel.type || rel[3],
-              filePath,
-              relationType: rel.relType || rel[5],
-              confidence: rel.confidence || rel[6] || 1.0,
+              depth, id: relId, name: rel.name || rel[2], type: rel.type || rel[3],
+              filePath, relationType: rel.relType || rel[5], confidence: rel.confidence || rel[6] || 1.0,
             });
           }
         }
       } catch (e) { logQueryError('impact:depth-traversal', e); }
+
+      // Bridge traversal: follow DEFINES edges to connect Function<->File<->Function via IMPORTS
+      // This finds symbols reachable through require()/import chains that direct edge traversal misses
+      if (relationTypes.includes('IMPORTS')) {
+        try {
+          const bridgeQuery = direction === 'upstream'
+            ? `MATCH (file)-[:CodeRelation {type: 'DEFINES'}]->(sym) WHERE sym.id IN [${idList}] WITH DISTINCT file MATCH (importer)-[:CodeRelation {type: 'IMPORTS'}]->(file) WITH DISTINCT importer MATCH (importer)-[:CodeRelation {type: 'DEFINES'}]->(caller) WHERE NOT caller.id IN [${visitedList}] RETURN DISTINCT caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, 'IMPORTS' AS relType, 0.8 AS confidence`
+            : `MATCH (file)-[:CodeRelation {type: 'DEFINES'}]->(sym) WHERE sym.id IN [${idList}] WITH DISTINCT file MATCH (file)-[:CodeRelation {type: 'IMPORTS'}]->(imported) WITH DISTINCT imported MATCH (imported)-[:CodeRelation {type: 'DEFINES'}]->(callee) WHERE NOT callee.id IN [${visitedList}] RETURN DISTINCT callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, 'IMPORTS' AS relType, 0.8 AS confidence`;
+          const bridgeResults = await executeQuery(repo.id, bridgeQuery).catch(() => []);
+          for (const rel of bridgeResults) {
+            const relId = rel.id || rel[0];
+            const filePath = rel.filePath || rel[3] || '';
+            if (!includeTests && isTestFilePath(filePath)) continue;
+            if (!visited.has(relId)) {
+              visited.add(relId);
+              nextFrontier.push(relId);
+              impacted.push({
+                depth, id: relId, name: rel.name || rel[1], type: rel.type || rel[2],
+                filePath, relationType: 'IMPORTS', confidence: rel.confidence || rel[5] || 0.8,
+              });
+            }
+          }
+        } catch (e) { logQueryError('impact:defines-bridge', e); }
+      }
       
       frontier = nextFrontier;
     }
@@ -1408,31 +1425,32 @@ export class LocalBackend {
     let affectedModules: any[] = [];
 
     if (impacted.length > 0) {
-      const allIds = impacted.map(i => `'${i.id.replace(/'/g, "''")}'`).join(', ');
-      const d1Ids = (grouped[1] || []).map((i: any) => `'${i.id.replace(/'/g, "''")}'`).join(', ');
+      // Cap IN-clause to prevent segfaults on arm64 with large result sets (#292)
+      const cappedImpacted = impacted.slice(0, 100);
+      const allIds = cappedImpacted.map(i => `'${i.id.replace(/'/g, "''")}'`).join(', ');
+      const d1Items = (grouped[1] || []).slice(0, 100);
+      const d1Ids = d1Items.map((i: any) => `'${i.id.replace(/'/g, "''")}'`).join(', ');
 
-      // Affected processes: which execution flows are broken and at which step
-      const [processRows, moduleRows, directModuleRows] = await Promise.all([
-        executeQuery(repo.id, `
-          MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
-          WHERE s.id IN [${allIds}]
-          RETURN p.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep, p.stepCount AS stepCount
-          ORDER BY hits DESC
-          LIMIT 20
-        `).catch(() => []),
-        executeQuery(repo.id, `
-          MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
-          WHERE s.id IN [${allIds}]
-          RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
-          ORDER BY hits DESC
-          LIMIT 20
-        `).catch(() => []),
-        d1Ids ? executeQuery(repo.id, `
-          MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
-          WHERE s.id IN [${d1Ids}]
-          RETURN DISTINCT c.heuristicLabel AS name
-        `).catch(() => []) : Promise.resolve([]),
-      ]);
+      // Run enrichment sequentially to avoid concurrent native query segfaults (#290, #292)
+      const processRows = await executeQuery(repo.id, `
+        MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
+        WHERE s.id IN [${allIds}]
+        RETURN p.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep, p.stepCount AS stepCount
+        ORDER BY hits DESC LIMIT 20
+      `).catch(() => []);
+      const moduleRows = await executeQuery(repo.id, `
+        MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
+        WHERE s.id IN [${allIds}]
+        RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
+        ORDER BY hits DESC LIMIT 20
+      `).catch(() => []);
+      const directModuleRows = d1Ids
+        ? await executeQuery(repo.id, `
+            MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
+            WHERE s.id IN [${d1Ids}]
+            RETURN DISTINCT c.heuristicLabel AS name
+          `).catch(() => [])
+        : [];
 
       affectedProcesses = processRows.map((r: any) => ({
         name: r.name || r[0],

@@ -27,6 +27,7 @@ program
   .option('-f, --force', 'Force full re-index even if up to date')
   .option('--embeddings', 'Enable embedding generation for semantic search (off by default)')
   .option('--skills', 'Generate repo-specific skill files from detected communities')
+   .option('--no-context', 'Skip generating AGENTS.md, CLAUDE.md, and skill files')
    .option('-v, --verbose', 'Enable verbose ingestion warnings (default: false)')
    .action(createLazyAction(() => import('./analyze.js'), 'analyzeCommand'));
 

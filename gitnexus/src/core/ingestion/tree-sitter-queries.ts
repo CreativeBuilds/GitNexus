@@ -51,6 +51,12 @@ export const TYPESCRIPT_QUERIES = `
 (export_statement
   source: (string) @import.source) @import
 
+; CommonJS require() with static string argument
+(call_expression
+  function: (identifier) @_fn
+  arguments: (arguments (string) @import.source)
+  (#eq? @_fn "require")) @import
+
 (call_expression
   function: (identifier) @call.name) @call
 
@@ -116,6 +122,12 @@ export const JAVASCRIPT_QUERIES = `
 ; Re-export statements: export { X } from './y'
 (export_statement
   source: (string) @import.source) @import
+
+; CommonJS require() with static string argument
+(call_expression
+  function: (identifier) @_fn
+  arguments: (arguments (string) @import.source)
+  (#eq? @_fn "require")) @import
 
 (call_expression
   function: (identifier) @call.name) @call
